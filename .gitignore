@@ -1,0 +1,71 @@
+# --- Never commit data, images, checkpoints or secrets ---
+/data/
+/datasets/
+/shards/
+/manifests/
+/outputs/
+/runs/
+wandb/
+lightning_logs/
+/checkpoints/
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.bin
+*.tar
+*.tar.gz
+*.zip
+*.h5
+*.npz
+*.npy
+*.parquet
+*.xlsx
+*.csv
+!tests/fixtures/**/*.csv
+
+# Images (tiny test fixtures are the only exception)
+*.jpg
+*.jpeg
+*.png
+*.tif
+*.tiff
+*.bmp
+*.webp
+!tests/fixtures/**/*.jpg
+!tests/fixtures/**/*.png
+!docs/**/*.png
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+client_secret*.json
+credentials*.json
+token*.json
+rclone.conf
+kaggle.json
+.netrc
+
+# Python / tooling
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.cache/
+logs/
+*.log
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
+
+# Private brief (mentions employer); keep local
+CLAUDE.md
