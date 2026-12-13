@@ -190,6 +190,89 @@ def safe_filename(image_id: int, name: str | None, url: str) -> str:
     return f"{image_id}_{stem}{ext}" if stem else f"{image_id}{ext}"
 
 
+# --------------------------------------------------------------------------- uploads
+
+
+class Uploader:
+    """Background rclone uploader so crawling never waits on (slower) uploads.
+
+    Sealed shards are uploaded one at a time, then marked ``.uploaded`` and deleted locally
+    (unless ``keep_local``). If more than ``max_pending_bytes`` of shards are waiting, crawling
+    pauses until the backlog drains, so the local disk cannot fill up.
+    """
+
+    def __init__(self, remote: str, keep_local: bool = False, max_pending_bytes: float = 10e9,
+                 extra_args: tuple[str, ...] = ("--drive-chunk-size", "64M")):
+        import queue
+
+        self.remote = remote.rstrip("/")
+        self.keep_local = keep_local
+        self.max_pending = max_pending_bytes
+        self.extra_args = list(extra_args)
+        self.q: queue.Queue = queue.Queue()
+        self.pending = 0
+        self.cond = threading.Condition()
+        self.queued: set[Path] = set()
+        self.thread = threading.Thread(target=self._run, name="uploader", daemon=True)
+        self.thread.start()
+
+    def submit_shard(self, tar: Path, sid: int) -> None:
+        with self.cond:
+            if tar in self.queued:
+                return
+            self.queued.add(tar)
+            self.pending += tar.stat().st_size
+        self.q.put(("shard", tar, f"{self.remote}/{sid}/shards/"))
+
+    def submit_file(self, path: Path, sid: int) -> None:
+        self.q.put(("file", path, f"{self.remote}/{sid}/"))
+
+    def wait_for_room(self, stop: threading.Event) -> None:
+        with self.cond:
+            while self.pending > self.max_pending and not stop.is_set():
+                log.info("upload backlog %.1f GB > %.1f GB; pausing downloads", self.pending / 1e9, self.max_pending / 1e9)
+                self.cond.wait(60)
+
+    def drain(self) -> None:
+        self.q.join()
+
+    def _rclone(self, src: Path, dest: str) -> subprocess.CompletedProcess:
+        cmd = ["rclone", "copy", str(src), dest, "--checksum", "--retries", "5", *self.extra_args]
+        return subprocess.run(cmd, check=False, capture_output=True, text=True)
+
+    def _run(self) -> None:
+        while True:
+            kind, path, dest = self.q.get()
+            try:
+                if kind == "file":
+                    if path.exists():
+                        self._rclone(path, dest)
+                    continue
+                for attempt in range(1, 1000):
+                    t0 = time.monotonic()
+                    res = self._rclone(path, dest)
+                    if res.returncode == 0:
+                        break
+                    log.error("upload of %s failed (attempt %d), retrying in 5 min: %s",
+                              path.name, attempt, res.stderr[-300:])
+                    time.sleep(300)
+                size = path.stat().st_size
+                path.with_suffix(".uploaded").touch()
+                if not self.keep_local:
+                    path.unlink()
+                    path.with_suffix(".tar.ok").unlink(missing_ok=True)
+                log.info("uploaded %s -> %s (%.0f MB at %.2f MB/s)", path.name, dest, size / 1e6,
+                         size / 1e6 / max(1e-6, time.monotonic() - t0))
+                with self.cond:
+                    self.pending -= size
+                    self.queued.discard(path)
+                    self.cond.notify_all()
+            except Exception:
+                log.exception("uploader error on %s", path)
+            finally:
+                self.q.task_done()
+
+
 # --------------------------------------------------------------------------- per-source state
 
 
@@ -221,13 +304,12 @@ class Stats:
 
 class SourceCrawler:
     def __init__(self, source_id: int, root: Path, http: Http, *, shard_bytes: int,
-                 remote: str | None, keep_local: bool):
+                 uploader: Uploader | None = None):
         self.sid = source_id
         self.dir = root / str(source_id)
         self.http = http
         self.shard_bytes = shard_bytes
-        self.remote = remote
-        self.keep_local = keep_local
+        self.uploader = uploader
         self.pages_path = self.dir / "pages.jsonl"
         self.manifest_path = self.dir / "manifest.csv"
         self.staging = self.dir / "staging"
@@ -239,6 +321,11 @@ class SourceCrawler:
         self._recover_staging()
         self.shard_idx, self.shard_size = self._current_shard()
         self.stats = Stats()
+        if self.uploader:  # shards sealed in an earlier run but never uploaded
+            for tar in sorted(self.shards.glob("*.tar")):
+                if tar.with_suffix(".tar.ok").exists() and not tar.with_suffix(".uploaded").exists():
+                    log.info("[%s] queueing earlier shard %s for upload", self.sid, tar.name)
+                    self.uploader.submit_shard(tar, self.sid)
 
     # ---- enumeration (resumable per page)
 
@@ -339,38 +426,26 @@ class SourceCrawler:
         log.info("[%s] sealed %s (%.0f MB)", self.sid, tar.name, tar.stat().st_size / 1e6)
         self.shard_idx += 1
         self.shard_size = 0
-        if self.remote:
-            self._upload(tar)
-
-    def _upload(self, tar: Path) -> None:
-        dest = f"{self.remote.rstrip('/')}/{self.sid}/shards/"
-        cmd = ["rclone", "copy", str(tar), dest, "--checksum", "--retries", "5"]
-        res = subprocess.run(cmd, check=False, capture_output=True, text=True)
-        if res.returncode != 0:
-            log.error("[%s] upload of %s failed (kept locally): %s", self.sid, tar.name, res.stderr[-500:])
-            return
-        tar.with_suffix(".uploaded").touch()
-        if not self.keep_local:
-            tar.unlink()
-            tar.with_suffix(".tar.ok").unlink(missing_ok=True)
-        log.info("[%s] uploaded %s -> %s", self.sid, tar.name, dest)
+        if self.uploader:
+            self.uploader.submit_shard(tar, self.sid)
+            self.uploader.submit_file(self.manifest_path, self.sid)
 
     def finish(self, final: bool) -> None:
         """Seal the open shard only when the source is complete, then sync manifest/state."""
         with self.lock:
             if final:
                 self._seal()
-        if self.remote:
-            dest = f"{self.remote.rstrip('/')}/{self.sid}/"
+        if self.uploader:
             for name in ("manifest.csv", "pages.jsonl", "stats.json"):
-                if (self.dir / name).exists():
-                    subprocess.run(["rclone", "copy", str(self.dir / name), dest], check=False, capture_output=True)
+                self.uploader.submit_file(self.dir / name, self.sid)
 
     # ---- downloading
 
     def fetch_one(self, image_id: int) -> None:
         if image_id in self.done_ids or self.http.stop.is_set():
             return
+        if self.uploader:
+            self.uploader.wait_for_room(self.http.stop)
         try:
             page = self.http.get(f"{BASE}/image/{image_id}/view/", coralnet=True).text
             info = parse_image_page(page)

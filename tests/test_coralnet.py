@@ -63,12 +63,12 @@ class FakeHttp(cn.Http):
 
 def test_crawl_resume_and_shards(tmp_path):
     http = FakeHttp()
-    c = cn.SourceCrawler(99, tmp_path, http, shard_bytes=10**9, remote=None, keep_local=True)
+    c = cn.SourceCrawler(99, tmp_path, http, shard_bytes=10**9)
     stats = c.run(max_images=2, workers=1)
     assert stats["images"] == 2 and not stats["complete"]
 
     # Restart: the finished browse page and images are skipped; the rest completes and is sealed.
-    c2 = cn.SourceCrawler(99, tmp_path, http, shard_bytes=10**9, remote=None, keep_local=True)
+    c2 = cn.SourceCrawler(99, tmp_path, http, shard_bytes=10**9)
     stats2 = c2.run(max_images=None, workers=1)
     assert stats2["images"] == 1 and stats2["complete"]
 
@@ -79,3 +79,36 @@ def test_crawl_resume_and_shards(tmp_path):
     assert len(tars) == 1
     with tarfile.open(tars[0]) as tf:
         assert sorted(tf.getnames()) == sorted(r["filename"] for r in rows)
+
+
+def test_uploader_runs_in_background_and_requeues_old_shards(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_rclone(self, src, dest):
+        calls.append((src.name, dest))
+
+        class R:
+            returncode = 0
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setattr(cn.Uploader, "_rclone", fake_rclone)
+    http = FakeHttp()
+    up = cn.Uploader("remote:x", keep_local=False)
+    c = cn.SourceCrawler(99, tmp_path, http, shard_bytes=1, uploader=up)  # seal after every image
+    c.run(max_images=None, workers=1)
+    up.drain()
+    shards = [n for n, d in calls if n.endswith(".tar")]
+    assert len(shards) == 3 and all(d == "remote:x/99/shards/" for n, d in calls if n.endswith(".tar"))
+    assert not list((tmp_path / "99" / "shards").glob("*.tar"))  # deleted after upload
+    assert len(list((tmp_path / "99" / "shards").glob("*.uploaded"))) == 3
+
+    # A sealed-but-not-uploaded shard from a crashed run is picked up on the next start.
+    stale = tmp_path / "99" / "shards" / "99-shard-00009.tar"
+    stale.write_bytes(b"x")
+    stale.with_suffix(".tar.ok").touch()
+    calls.clear()
+    cn.SourceCrawler(99, tmp_path, http, shard_bytes=1, uploader=up)
+    up.drain()
+    assert ("99-shard-00009.tar", "remote:x/99/shards/") in calls

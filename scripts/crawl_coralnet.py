@@ -16,7 +16,7 @@ import logging
 import sys
 from pathlib import Path
 
-from vidruma.data.coralnet import BlockedError, Http, SourceCrawler, load_contact_email
+from vidruma.data.coralnet import BlockedError, Http, SourceCrawler, Uploader, load_contact_email
 
 log = logging.getLogger("vidruma.crawl")
 
@@ -31,6 +31,8 @@ def main() -> int:
     ap.add_argument("--shard-gb", type=float, default=1.5)
     ap.add_argument("--remote", default=None, help="rclone destination, e.g. gdrive:reef-ml/coralnet")
     ap.add_argument("--keep-local", action="store_true", help="keep shards locally after upload")
+    ap.add_argument("--max-pending-gb", type=float, default=10.0,
+                    help="pause downloads while more than this many GB of shards await upload")
     args = ap.parse_args()
     if args.rate > 1.0:
         ap.error("--rate above 1 request/s is not allowed (CoralNet is an academic server)")
@@ -42,19 +44,25 @@ def main() -> int:
         handlers=[logging.StreamHandler(), logging.FileHandler(args.out / "crawl.log")],
     )
     http = Http(load_contact_email(), rate=args.rate)
-    for sid in args.sources:
-        crawler = SourceCrawler(sid, args.out, http, shard_bytes=int(args.shard_gb * 1e9),
-                                remote=args.remote, keep_local=args.keep_local)
-        try:
+    uploader = Uploader(args.remote, args.keep_local, args.max_pending_gb * 1e9) if args.remote else None
+    code = 0
+    try:
+        for sid in args.sources:
+            crawler = SourceCrawler(sid, args.out, http, shard_bytes=int(args.shard_gb * 1e9),
+                                    uploader=uploader)
             stats = crawler.run(args.max_images, args.workers)
-        except BlockedError as e:
-            log.error("STOPPED: %s. Progress is saved; check before restarting.", e)
-            return 2
-        except KeyboardInterrupt:
-            log.warning("Interrupted; progress is saved. Re-run the same command to resume.")
-            return 130
-        log.info("[%s] done: %s", sid, stats)
-    return 0
+            log.info("[%s] done: %s", sid, stats)
+    except BlockedError as e:
+        log.error("STOPPED: %s. Progress is saved; check before restarting.", e)
+        code = 2
+    except KeyboardInterrupt:
+        log.warning("Interrupted; progress is saved. Re-run the same command to resume.")
+        return 130
+    if uploader:
+        log.info("waiting for remaining uploads to finish...")
+        uploader.drain()
+        log.info("all uploads finished")
+    return code
 
 
 if __name__ == "__main__":
