@@ -475,6 +475,21 @@ class SourceCrawler:
         self._store(image_id, filename, data, row)
         self.stats.add(len(data))
 
+    retry_pause = 120  # seconds before re-trying failed images
+
+    def _fetch_all(self, ids: list[int], workers: int, log_every: int) -> BlockedError | None:
+        blocked: BlockedError | None = None
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(self.fetch_one, i) for i in ids]
+            for n, fut in enumerate(futures, 1):
+                try:
+                    fut.result()
+                except BlockedError as e:
+                    blocked = blocked or e
+                if n % log_every == 0 or n == len(futures):
+                    log.info("[%s] %d/%d  %s", self.sid, n, len(futures), self.stats.summary())
+        return blocked
+
     def run(self, max_images: int | None, workers: int, log_every: int = 25) -> dict:
         all_ids = self.enumerate_ids(need=None if max_images is None else len(self.done_ids) + max_images)
         todo = [i for i in all_ids if i not in self.done_ids]
@@ -483,17 +498,21 @@ class SourceCrawler:
         log.info("[%s] %d ids known, %d already downloaded, %d to fetch",
                  self.sid, len(all_ids), len(self.done_ids), len(todo))
         _, complete = self.load_pages()
-        blocked: BlockedError | None = None
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(self.fetch_one, i) for i in todo]
-            for n, fut in enumerate(futures, 1):
-                try:
-                    fut.result()
-                except BlockedError as e:
-                    blocked = blocked or e
-                if n % log_every == 0 or n == len(futures):
-                    log.info("[%s] %d/%d  %s", self.sid, n, len(futures), self.stats.summary())
+        blocked = self._fetch_all(todo, workers, log_every)
+        # Images that failed (e.g. during a network drop-out) get up to two more passes, after a pause.
+        for attempt in (1, 2):
+            missing = [i for i in todo if i not in self.done_ids]
+            if blocked or not missing:
+                break
+            log.info("[%s] retry pass %d for %d failed images in %ds", self.sid, attempt, len(missing),
+                     self.retry_pause)
+            if self.http.stop.wait(self.retry_pause):
+                break
+            blocked = self._fetch_all(missing, workers, log_every)
         final = complete and not blocked and all(i in self.done_ids for i in all_ids)
+        if not final and not blocked and max_images is None:
+            log.warning("[%s] still missing %d images; re-run later to fetch them", self.sid,
+                        sum(i not in self.done_ids for i in all_ids))
         stats = {"source": self.sid, "complete": final, **self.stats.summary(),
                  "coralnet_requests": self.http.n_coralnet}
         (self.dir / "stats.json").write_text(json.dumps(stats, indent=2))

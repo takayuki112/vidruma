@@ -112,3 +112,21 @@ def test_uploader_runs_in_background_and_requeues_old_shards(tmp_path, monkeypat
     cn.SourceCrawler(99, tmp_path, http, shard_bytes=1, uploader=up)
     up.drain()
     assert ("99-shard-00009.tar", "remote:x/99/shards/") in calls
+
+
+def test_failed_images_are_retried_before_moving_on(tmp_path):
+    class Flaky(FakeHttp):
+        def __init__(self):
+            super().__init__()
+            self.failures_left = {12: 1}
+
+        def get(self, url, *, coralnet):
+            if "/image/12/view/" in url and self.failures_left[12]:
+                self.failures_left[12] -= 1
+                raise RuntimeError("network drop-out")
+            return super().get(url, coralnet=coralnet)
+
+    c = cn.SourceCrawler(99, tmp_path, Flaky(), shard_bytes=10**9)
+    c.retry_pause = 0
+    stats = c.run(max_images=None, workers=1)
+    assert stats["complete"] and stats["failed"] == 1 and stats["images"] == 3
