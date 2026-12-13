@@ -6,12 +6,15 @@ from PIL import Image
 
 from vidruma.data import coralnet as cn
 
+# Pagination markup copied from a real CoralNet browse page (Dec 2026).
 BROWSE = """<div id="content-container">
 <a href="/image/11/view/"><img></a><a href="/image/12/view/"><img></a>
-<a href="?page=2">Next &gt;</a></div>"""
+<div class="pagination-links"><span> Page 1 of 2 </span>
+<a href="?page=2" class="prev-next-page" title="Next page"> &gt; </a></div></div>"""
 
 BROWSE_LAST = """<div id="content-container"><a href="/image/13/view/"><img></a>
-<a href="?page=1">&lt; Previous</a></div>"""
+<div class="pagination-links"><a href="?page=1" class="prev-next-page" title="Previous page"> &lt; </a>
+<span> Page 2 of 2 </span></div></div>"""
 
 IMAGE = """<div id="original_image_container"><img src="https://s3.example/media/images/abc.JPG?Sig=1&amp;X=2" /></div>
 <table class="detail_table horizontal"><tr><th>Date</th><th>Aux1</th></tr><tr><td>2021-03-28</td><td>-</td></tr></table>

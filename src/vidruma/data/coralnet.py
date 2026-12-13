@@ -143,10 +143,15 @@ def parse_browse_page(html: str) -> tuple[list[int], bool]:
         m = re.fullmatch(r"/image/(\d+)/view/", a["href"])
         if m and int(m.group(1)) not in ids:
             ids.append(int(m.group(1)))
+    # CoralNet: <span>Page 1 of 389</span> <a href="?page=2" title="Next page"> &gt; </a>
     has_next = any(
-        re.search(r"[?&]page=\d+", a["href"]) and "next" in a.get_text(" ", strip=True).lower()
+        re.search(r"[?&]page=\d+", a["href"])
+        and "next" in (a.get("title", "") + " " + a.get_text(" ", strip=True)).lower()
         for a in container.find_all("a", href=True)
     )
+    m = re.search(r"Page\s+(\d+)\s+of\s+(\d+)", container.get_text(" ", strip=True))
+    if m:
+        has_next = has_next or int(m.group(1)) < int(m.group(2))
     return ids, has_next
 
 
