@@ -23,9 +23,33 @@ Most of these are Red Sea or **Maldives**. There are 9 Maldives sources: 2795, 3
 3417, 3421, 3460, 3497, 3499, 3551. So the Maldives is **not** under-represented in ReefNet.
 The gaps are the Chagos, Seychelles, Mauritius, India (Lakshadweep, Andaman) and Sri Lanka.
 
-## Possible leakage inside ReefNet
+## Likely train/test leakage inside ReefNet (Maldives)
 
-`Maldives_Katie` (3460, **test**) and `2Maldives_2Katie` (3551, **train**) both list exactly
-7,202 images from the same contributors. They may be the same images. This is unconfirmed;
-confirm with image hashes after crawling a sample from both. If they are duplicates, ReefNet's
-published test scores for the Maldives are optimistic.
+Image names in the Maldives sources are survey photo IDs. For example,
+`ADD_167_10m_20210328_T2_14` reads as site 167, 10 m depth, 28 March 2021, transect 2, frame 14.
+The **same photo names appear in several ReefNet sources, including across ReefNet's train/test
+split**:
+
+| Pair | Splits | Shared image names |
+|---|---|---|
+| 2795 Maldives_2021 vs 3460 Maldives_Katie | train vs **test** | 223 |
+| 3551 2Maldives_2Katie vs 3460 Maldives_Katie | train vs **test** | 57 |
+| 2795 vs 3499 mal100 | train vs train | 544 |
+| 3499 vs 3551 | train vs train | 223 |
+
+The annotated points in shared images are different (0 identical row/column/label triples
+between 3460 and 3551). These are different annotation passes, probably over the same photos.
+If the pixels match, models trained on ReefNet have already seen photos in its Maldives test
+set, and the published Maldives test scores are optimistic.
+
+**To confirm:** crawl 3460 and compare SHA-256 hashes (or perceptual hashes, if re-encoded) with
+2795. Matching names alone don't prove the pixels are identical.
+
+## No bleaching labels for the Indian Ocean in ReefNet
+
+ReefNet has 13,890 "Bleached" points overall (1.1% of hard-coral points), mostly from Hawaii.
+Across all 13 Central Indian Ocean Islands and Western Indian Ocean sources there are **15**.
+The Arabian Gulf source (1713, test) has 1,878. Bleaching estimates for the Indian Ocean
+therefore need new labels; this is why the Chagos 2015 and Kenya 2024 bleaching sources matter.
+
+Note: the CSV uses non-breaking spaces in region names; `vidruma.data.reefnet.load` normalises them.

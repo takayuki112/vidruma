@@ -23,7 +23,7 @@ Coral cover in Lakshadweep (India) fell from about 37% in 1998 to about 19% in 2
 
 | Dataset | Source | Licence |
 |---|---|---|
-| Coralscapes | [EPFL-ECEO/coralscapes](https://huggingface.co/datasets/EPFL-ECEO/coralscapes) | Apache-2.0 according to the Hugging Face metadata (to be confirmed against the dataset card and paper) |
+| Coralscapes | [EPFL-ECEO/coralscapes](https://huggingface.co/datasets/EPFL-ECEO/coralscapes) | Apache-2.0 (confirmed on the dataset card) |
 | ReefNet | [ReefNet/ReefNet-1.0](https://huggingface.co/datasets/ReefNet/ReefNet-1.0) | CC-BY-NC-SA-4.0 (non-commercial, share-alike) |
 | CoralNet sources | [coralnet.ucsd.edu](https://coralnet.ucsd.edu) | Set per source by each source's owners |
 
