@@ -6,8 +6,6 @@ Writes CSVs and summary.json to outputs/eda_reefnet/. Used by notebooks/02_eda_r
 import json
 from pathlib import Path
 
-import pandas as pd
-
 from vidruma.data.reefnet import load
 
 INDIAN_OCEAN_PROVINCES = {
@@ -46,7 +44,7 @@ def main(root: Path = Path("data/reefnet"), out: Path = Path("outputs/eda_reefne
         "labels": int(d["Sorted_ReefNet_label"].nunique()),
         "split_points": d["Train_or_Test"].value_counts().to_dict(),
         "broad_category_points": d["Broad_category"].value_counts().to_dict(),
-        "hard_coral_points": len(hc), "hard_coral_genera_with_points": int(len(genus)),
+        "hard_coral_points": len(hc), "hard_coral_genera_with_points": len(genus),
         "top10_genera": genus.head(10).to_dict(),
         "condition_points": d["Condition_indication"].value_counts().to_dict(),
         "bleached_pct_of_hard_coral": round(100 * (hc["Condition_indication"] == "Bleached").mean(), 2),

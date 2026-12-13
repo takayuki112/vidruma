@@ -11,7 +11,14 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
-from vidruma.data.coralscapes import COVER_GROUP, ID2LABEL, SPLITS, color_palette, iter_split, overlay
+from vidruma.data.coralscapes import (
+    COVER_GROUP,
+    ID2LABEL,
+    SPLITS,
+    color_palette,
+    iter_split,
+    overlay,
+)
 
 
 def main(root: Path = Path("data/coralscapes"), out: Path = Path("outputs/eda_coralscapes"),

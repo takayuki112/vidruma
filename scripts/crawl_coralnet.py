@@ -18,6 +18,8 @@ from pathlib import Path
 
 from vidruma.data.coralnet import BlockedError, Http, SourceCrawler, load_contact_email
 
+log = logging.getLogger("vidruma.crawl")
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -46,12 +48,12 @@ def main() -> int:
         try:
             stats = crawler.run(args.max_images, args.workers)
         except BlockedError as e:
-            logging.error("STOPPED: %s. Progress is saved; check before restarting.", e)
+            log.error("STOPPED: %s. Progress is saved; check before restarting.", e)
             return 2
         except KeyboardInterrupt:
-            logging.warning("Interrupted; progress is saved. Re-run the same command to resume.")
+            log.warning("Interrupted; progress is saved. Re-run the same command to resume.")
             return 130
-        logging.info("[%s] done: %s", sid, stats)
+        log.info("[%s] done: %s", sid, stats)
     return 0
 
 

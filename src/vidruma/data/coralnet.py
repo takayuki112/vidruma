@@ -345,7 +345,7 @@ class SourceCrawler:
     def _upload(self, tar: Path) -> None:
         dest = f"{self.remote.rstrip('/')}/{self.sid}/shards/"
         cmd = ["rclone", "copy", str(tar), dest, "--checksum", "--retries", "5"]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if res.returncode != 0:
             log.error("[%s] upload of %s failed (kept locally): %s", self.sid, tar.name, res.stderr[-500:])
             return
@@ -364,7 +364,7 @@ class SourceCrawler:
             dest = f"{self.remote.rstrip('/')}/{self.sid}/"
             for name in ("manifest.csv", "pages.jsonl", "stats.json"):
                 if (self.dir / name).exists():
-                    subprocess.run(["rclone", "copy", str(self.dir / name), dest], capture_output=True)
+                    subprocess.run(["rclone", "copy", str(self.dir / name), dest], check=False, capture_output=True)
 
     # ---- downloading
 
@@ -379,7 +379,7 @@ class SourceCrawler:
                 width, height = im.size
         except BlockedError:
             raise
-        except Exception as e:  # noqa: BLE001 - log and continue with the next image
+        except Exception as e:
             with self.stats.lock:
                 self.stats.failed += 1
                 failing = self.stats.failed >= 20 and self.stats.failed > self.stats.images
