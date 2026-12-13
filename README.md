@@ -55,6 +55,10 @@ notebooks/          EDA and baseline notebooks (Colab/Kaggle-ready)
 tests/              small tests on tiny fixtures
 ```
 
+## AI assistance
+
+Parts of this codebase were developed with AI assistance (Claude Code). All code is reviewed by the maintainer.
+
 ## Privacy
 
 This project does not collect any personal data. The CoralNet crawler sends a User-Agent with a contact address so that server admins can reach the maintainer.

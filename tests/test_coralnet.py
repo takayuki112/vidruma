@@ -1,0 +1,78 @@
+import csv
+import io
+import tarfile
+
+from PIL import Image
+
+from vidruma.data import coralnet as cn
+
+BROWSE = """<div id="content-container">
+<a href="/image/11/view/"><img></a><a href="/image/12/view/"><img></a>
+<a href="?page=2">Next &gt;</a></div>"""
+
+BROWSE_LAST = """<div id="content-container"><a href="/image/13/view/"><img></a>
+<a href="?page=1">&lt; Previous</a></div>"""
+
+IMAGE = """<div id="original_image_container"><img src="https://s3.example/media/images/abc.JPG?Sig=1&amp;X=2" /></div>
+<table class="detail_table horizontal"><tr><th>Date</th><th>Aux1</th></tr><tr><td>2021-03-28</td><td>-</td></tr></table>
+<div class="details"><ul><li>Name: ADD 167/T1_01.JPG</li><li>Full resolution: 40 x 30 pixels</li>
+<li>Upload date: Oct. 4, 2021</li></ul></div>"""
+
+
+def test_parse_browse_pages():
+    assert cn.parse_browse_page(BROWSE) == ([11, 12], True)
+    assert cn.parse_browse_page(BROWSE_LAST) == ([13], False)
+
+
+def test_parse_image_page():
+    info = cn.parse_image_page(IMAGE)
+    assert info["url"] == "https://s3.example/media/images/abc.JPG?Sig=1&X=2"
+    assert info["name"] == "ADD 167/T1_01.JPG"
+    assert (info["page_width"], info["page_height"]) == (40, 30)
+    assert info["date"] == "2021-03-28" and info["aux1"] == ""
+    assert cn.safe_filename(7, info["name"], info["url"]) == "7_T1_01.jpg"
+
+
+def _jpeg() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 30), "white").save(buf, "JPEG")
+    return buf.getvalue()
+
+
+class FakeHttp(cn.Http):
+    def __init__(self):
+        super().__init__("test@example.org", rate=1000)
+        self.pages = {1: BROWSE, 2: BROWSE_LAST}
+
+    def get(self, url, *, coralnet):
+        class R:
+            pass
+
+        r = R()
+        if "browse" in url:
+            r.text = self.pages[int(url.rsplit("=", 1)[1])]
+        elif "/view/" in url:
+            r.text = IMAGE
+        else:
+            r.content = _jpeg()
+        return r
+
+
+def test_crawl_resume_and_shards(tmp_path):
+    http = FakeHttp()
+    c = cn.SourceCrawler(99, tmp_path, http, shard_bytes=10**9, remote=None, keep_local=True)
+    stats = c.run(max_images=2, workers=1)
+    assert stats["images"] == 2 and not stats["complete"]
+
+    # Restart: the finished browse page and images are skipped; the rest completes and is sealed.
+    c2 = cn.SourceCrawler(99, tmp_path, http, shard_bytes=10**9, remote=None, keep_local=True)
+    stats2 = c2.run(max_images=None, workers=1)
+    assert stats2["images"] == 1 and stats2["complete"]
+
+    rows = list(csv.DictReader((tmp_path / "99" / "manifest.csv").open()))
+    assert [int(r["image_id"]) for r in rows] == [11, 12, 13]
+    assert all(r["width"] == "40" and len(r["sha256"]) == 64 for r in rows)
+    tars = list((tmp_path / "99" / "shards").glob("*.tar"))
+    assert len(tars) == 1
+    with tarfile.open(tars[0]) as tf:
+        assert sorted(tf.getnames()) == sorted(r["filename"] for r in rows)
