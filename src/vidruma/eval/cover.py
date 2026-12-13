@@ -34,13 +34,22 @@ def cover(mask: np.ndarray) -> dict[str, float]:
     return res
 
 
-def folder_report(rows: list[dict], out_csv: Path) -> pd.DataFrame:
-    """Write a per-image CSV plus a final MEAN row (benthic-pixel-weighted means would bias to
-    images with more seafloor, so this is the plain per-image mean, as in quadrat surveys)."""
+MIN_BENTHIC_FRAC = 0.2
+
+
+def folder_report(rows: list[dict], out_csv: Path, min_benthic_frac: float = MIN_BENTHIC_FRAC) -> pd.DataFrame:
+    """Write a per-image CSV plus a final MEAN row.
+
+    Images where less than ``min_benthic_frac`` of the frame is seafloor (open water, fish
+    portraits, blurry shots) get ``usable=False`` and are left out of the MEAN. The MEAN is the
+    plain per-image mean, as in quadrat surveys, not a pixel-weighted one.
+    """
     df = pd.DataFrame(rows)
+    df["usable"] = df["benthic_pixel_frac"] >= min_benthic_frac
     num = df.select_dtypes("number").columns
-    mean = df[num].mean().to_dict()
-    mean.update({c: "MEAN" for c in df.columns if c not in num})
+    mean = df.loc[df["usable"], num].mean().to_dict()
+    mean.update({c: "MEAN" for c in df.columns if c not in num and c != "usable"})
+    mean["usable"] = int(df["usable"].sum())
     df = pd.concat([df, pd.DataFrame([mean])], ignore_index=True)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     df.round(3).to_csv(out_csv, index=False)

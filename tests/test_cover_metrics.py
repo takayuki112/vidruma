@@ -26,3 +26,13 @@ def test_confusion_matrix_iou_ignores_unlabelled():
     iou = cm.iou()
     assert iou[1] == 0.5 and abs(iou[2] - 2 / 3) < 1e-9
     assert abs(cm.miou() - (0.5 + 2 / 3) / 2) < 1e-9
+
+
+def test_folder_report_skips_images_without_seafloor(tmp_path):
+    from vidruma.eval.cover import folder_report
+
+    water = np.full((10, 10), 13, np.uint8)
+    reef = np.full((10, 10), 17, np.uint8)
+    df = folder_report([{"image": "a", **cover(water)}, {"image": "b", **cover(reef)}], tmp_path / "c.csv")
+    assert list(df["usable"][:2]) == [False, True]
+    assert df.iloc[-1]["live_coral_pct"] == 100 and df.iloc[-1]["usable"] == 1
