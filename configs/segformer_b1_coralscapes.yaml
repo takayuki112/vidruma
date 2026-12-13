@@ -1,0 +1,20 @@
+# SegFormer B1 fine-tuned on Coralscapes at half resolution (512x1024 images, 512x512 crops).
+# Fits a 4 GB GPU (RTX A500) for sanity runs; the full run is meant for Kaggle/Colab.
+backbone: nvidia/mit-b1
+data: local            # "hf" on Kaggle/Colab: downloads EPFL-ECEO/coralscapes from Hugging Face
+data_root: data/coralscapes
+scale: 0.5             # downscale 1024x2048 -> 512x1024 before cropping
+crop: 512
+scale_jitter: [0.75, 1.5]
+batch_size: 2
+grad_accum: 4          # effective batch 8, as in the Coralscapes paper
+lr: 6.0e-5
+head_lr_mult: 10.0
+weight_decay: 0.01
+max_steps: 20000
+warmup_steps: 500
+eval_every: 1000
+eval_images: 166       # full validation split
+num_workers: 2
+seed: 0
+out: outputs/train/segformer_b1_coralscapes
