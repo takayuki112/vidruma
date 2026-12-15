@@ -1,0 +1,26 @@
+# Our Coralscapes B1, fine-tuned on expert points from part of Kenya 2024 (CoralNet source 4963).
+init: outputs/train/segformer_b1_coralscapes/best
+source: 4963
+cache: data/point_cache/4963     # self-contained; copy this folder to run on Colab/Kaggle
+split:                           # whole reef areas: numbered quadrats on one reef are near-neighbours
+  train: ["Watamu-Uyombo", "Kisite National Park", "Mombasa"]
+  val: ["Pate (Lamu)"]
+  test: ["Watamu-Round Reef", "Shimoni-Wasini"]
+data: local                      # Coralscapes; "hf" on Colab/Kaggle
+data_root: data/coralscapes
+short_side: 512
+crop: 512
+scale_jitter: [0.75, 1.5]
+batch_size: 2
+grad_accum: 4                    # half point crops, half Coralscapes crops
+lr: 3.0e-5
+head_lr_mult: 3.0
+weight_decay: 0.01
+max_steps: 3000
+warmup_steps: 200
+eval_every: 250
+coralscapes_every: 1000
+coralscapes_images: 166
+num_workers: 2
+seed: 0
+out: outputs/train/b1_kenya_points

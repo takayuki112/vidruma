@@ -4,6 +4,10 @@
 
 Needs scripts/fetch_annotated.py to have run. Predictions are cached per source and model in
 outputs/eval_points/, so re-running only recomputes the tables.
+
+Fine-tuned checkpoints are passed as name=path (512 px). --regions limits scoring to the test areas:
+  uv run python scripts/eval_points.py 4963 --models b1 b1kenya=outputs/train/b1_kenya_points/best \\
+      --regions "Watamu-Round Reef" "Shimoni-Wasini" --tag kenya_test
 """
 
 import argparse
@@ -26,7 +30,7 @@ MODELS = {  # name: (checkpoint, short side, window)
     "b2": ("b2", 1024, 1024),
     "b5": ("b5", 1024, 1024),
 }
-NAMES = {6447: "Chagos 2015", 4963: "Kenya 2024", 6712: "Seychelles", 8436: "Mauritius"}
+NAMES = {6447: "Chagos 2015", 4963: "Kenya 2024", 6712: "Seychelles", 8436: "Mauritius", 6625: "Oman 2024"}
 
 
 def predict_points(sid: int, name: str, pts: pd.DataFrame, out: Path) -> pd.DataFrame:
@@ -83,25 +87,36 @@ def summarise(df: pd.DataFrame) -> tuple[dict, pd.DataFrame, pd.DataFrame]:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("sources", nargs="+", type=int)
-    ap.add_argument("--models", nargs="+", default=list(MODELS), choices=list(MODELS))
+    ap.add_argument("--models", nargs="+", default=list(MODELS))
     ap.add_argument("--out", type=Path, default=Path("outputs/eval_points"))
+    ap.add_argument("--regions", nargs="+", help="score only photos from these values of the Region column")
+    ap.add_argument("--tag", default="", help="suffix for the output tables")
     a = ap.parse_args()
+    for m in [m for m in a.models if "=" in m]:
+        MODELS[m.split("=", 1)[0]] = (m.split("=", 1)[1], 512, 512)
+    a.models = [m.split("=", 1)[0] for m in a.models]
+    if unknown := set(a.models) - set(MODELS):
+        ap.error(f"unknown models: {sorted(unknown)}")
+    tag = f"_{a.tag}" if a.tag else ""
     a.out.mkdir(parents=True, exist_ok=True)
     allres = {}
     for sid in a.sources:
         pts = load_points(Path(f"data/coralnet_annotations/{sid}.csv"), Path(f"data/coralnet/{sid}/manifest.csv"))
         for name in a.models:
             t0 = time.perf_counter()
-            res, conf, scores = summarise(predict_points(sid, name, pts, a.out))
+            df = predict_points(sid, name, pts, a.out)
+            if a.regions:
+                df = df[df["Region"].isin(a.regions)]
+            res, conf, scores = summarise(df)
             allres[f"{sid}_{name}"] = res
             print(f"\n=== {NAMES.get(sid, sid)} / {name}  ({time.perf_counter() - t0:.0f}s)")
             print(json.dumps({k: v for k, v in res.items() if k != "cover"}))
             print(pd.DataFrame(res["cover"]).T.to_string())
             print((scores * [1, 100, 100, 100]).round(1).to_string())
             print("rows = expert, columns = model\n" + conf.to_string(), flush=True)
-            conf.to_csv(a.out / f"{sid}_{name}_confusion.csv")
-            scores.to_csv(a.out / f"{sid}_{name}_scores.csv")
-    (a.out / "summary.json").write_text(json.dumps(allres, indent=2))
+            conf.to_csv(a.out / f"{sid}_{name}{tag}_confusion.csv")
+            scores.to_csv(a.out / f"{sid}_{name}{tag}_scores.csv")
+    (a.out / f"summary{tag}.json").write_text(json.dumps(allres, indent=2))
 
 
 if __name__ == "__main__":

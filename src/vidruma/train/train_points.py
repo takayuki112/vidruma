@@ -1,0 +1,168 @@
+"""Fine-tune a Coralscapes SegFormer on sparse expert points, mixed with Coralscapes masks.
+
+  uv run python -m vidruma.train.train_points --config configs/b1_kenya_points.yaml
+
+A point only says which cover group is right (e.g. "bleached coral"), not which of the 39 classes.
+The loss is therefore -log of the summed probability of all classes in that group. Half of the
+micro-batches are Coralscapes crops with full masks, so the other classes are not forgotten.
+
+Splits are whole reef areas. The checkpoint is chosen on the validation area only (macro F1 over
+live, bleached, algae and other); test areas and other sources are never looked at here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+import yaml
+from PIL import Image
+from torch.utils.data import DataLoader
+
+from vidruma.data.coralscapes import COVER_GROUP
+from vidruma.data.point_images import GROUP_INDEX, IGNORE, PointCrops, build_cache
+from vidruma.eval.points import confusion, group_scores, load_points
+from vidruma.models.segformer import predict
+from vidruma.train.train_seg import CoralscapesTrain, evaluate, load_split
+
+SELECT = ["live_coral", "bleached_coral", "algae", "other"]
+CLASS_TO_GROUP = torch.tensor([GROUP_INDEX[COVER_GROUP[i]] for i in range(40)])
+
+
+def group_point_loss(logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Mean -log P(group) over annotated pixels. logits (B, 40, H, W), y (B, H, W) group index."""
+    keep = y != IGNORE
+    if not keep.any():
+        return logits.sum() * 0
+    logp = F.log_softmax(logits.permute(0, 2, 3, 1)[keep], dim=1)
+    in_group = CLASS_TO_GROUP.to(y.device)[None] == y[keep][:, None]
+    return -torch.logsumexp(logp.masked_fill(~in_group, float("-inf")), dim=1).mean()
+
+
+@torch.inference_mode()
+def validate(model, df: pd.DataFrame, root: Path, short: int, crop: int) -> pd.DataFrame:
+    model.eval()
+    parts = []
+    for name, g in df[df["truth"].notna()].groupby("image"):
+        with Image.open(root / name) as im:
+            mask = predict(model, im.convert("RGB"), short_side=short, crop=crop)
+        h, w = mask.shape
+        parts.append(g.assign(pred=[COVER_GROUP[c] for c in mask[(g["v"] * h).astype(int), (g["u"] * w).astype(int)]]))
+    model.train()
+    d = pd.concat(parts)
+    return group_scores(confusion(d["truth"], d["pred"]))
+
+
+def cycle(loader):
+    while True:
+        yield from loader
+
+
+def train(cfg: dict) -> dict:
+    from transformers import SegformerForSemanticSegmentation
+
+    random.seed(cfg["seed"])
+    np.random.seed(cfg["seed"])
+    torch.manual_seed(cfg["seed"])
+    out, root = Path(cfg["out"]), Path(cfg["cache"])
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "config.json").write_text(json.dumps(cfg, indent=2))
+    if not (root / "points.parquet").exists():
+        sid = cfg["source"]
+        build_cache(load_points(Path(f"data/coralnet_annotations/{sid}.csv"), Path(f"data/coralnet/{sid}/manifest.csv")),
+                    Path(f"data/eval_images/{sid}"), root)
+    df = pd.read_parquet(root / "points.parquet")
+    split = {a: s for s in ("train", "val", "test") for a in cfg["split"][s]}
+    if set(df["Region"]) != set(split):
+        raise ValueError(f"split does not cover regions exactly: {set(df['Region']) ^ set(split)}")
+    df["split"] = df["Region"].map(split)
+    tr, va = df[df["split"] == "train"], df[df["split"] == "val"]
+    print({s: (g["image"].nunique(), g["truth"].value_counts().to_dict()) for s, g in df.groupby("split")}, flush=True)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    amp = torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported() else torch.float16
+    jitter = tuple(cfg["scale_jitter"])
+    kw = {"batch_size": cfg["batch_size"], "shuffle": True, "drop_last": True, "num_workers": cfg["num_workers"],
+          "pin_memory": device == "cuda", "persistent_workers": cfg["num_workers"] > 0}
+    points = cycle(DataLoader(PointCrops(tr, root, cfg["short_side"], cfg["crop"], jitter), **kw))
+    masks = cycle(DataLoader(CoralscapesTrain(load_split("train", cfg["data"], cfg["data_root"]), 0.5,
+                                              cfg["crop"], jitter), **kw))
+    cs_val = load_split("validation", cfg["data"], cfg["data_root"])
+
+    model = SegformerForSemanticSegmentation.from_pretrained(cfg["init"]).to(device).train()
+    head = [p for n, p in model.named_parameters() if n.startswith("decode_head")]
+    body = [p for n, p in model.named_parameters() if not n.startswith("decode_head")]
+    opt = torch.optim.AdamW([{"params": body, "lr": cfg["lr"]}, {"params": head, "lr": cfg["lr"] * cfg["head_lr_mult"]}],
+                            weight_decay=cfg["weight_decay"])
+    total, warm = cfg["max_steps"], min(cfg["warmup_steps"], max(1, cfg["max_steps"] // 10))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: (s + 1) / warm if s < warm else max(0.0, 1 - (s - warm) / max(1, total - warm)))
+    scaler = torch.amp.GradScaler(enabled=device == "cuda" and amp == torch.float16)
+
+    log, best, best_step, t0 = [], -1.0, 0, time.perf_counter()
+
+    def check(step: int, losses: dict) -> None:
+        nonlocal best, best_step
+        s = validate(model, va, root, cfg["short_side"], cfg["crop"])
+        score = float(s.loc[SELECT, "f1"].fillna(0).mean())
+        row = {"step": step, "minutes": round((time.perf_counter() - t0) / 60, 1), **losses, "val_macro_f1": score,
+               **{f"{g}_{m}": s.loc[g, m] for g in SELECT for m in ("recall", "precision")}}
+        if step % cfg["coralscapes_every"] == 0 or step == total:
+            row["coralscapes_val_miou"] = evaluate(model, cs_val, {"scale": 0.5, "crop": 512}, cfg["coralscapes_images"])
+        log.append(row)
+        pd.DataFrame(log).to_csv(out / "log.csv", index=False)
+        print({k: round(float(v), 3) for k, v in row.items()}, flush=True)
+        if score > best:
+            best, best_step = score, step
+            model.save_pretrained(out / "best")
+
+    check(0, {})
+    sums = {"points": 0.0, "masks": 0.0}
+    for step in range(1, total + 1):
+        opt.zero_grad(set_to_none=True)
+        for kind, it in (("points", points), ("masks", masks)) * (cfg["grad_accum"] // 2):
+            x, y = (t.to(device, non_blocking=True) for t in next(it))
+            with torch.autocast(device_type=device, dtype=amp, enabled=device == "cuda"):
+                logits = model(pixel_values=x).logits
+            logits = F.interpolate(logits.float(), size=y.shape[-2:], mode="bilinear", align_corners=False)
+            loss = group_point_loss(logits, y) if kind == "points" else F.cross_entropy(logits, y, ignore_index=0)
+            scaler.scale(loss / cfg["grad_accum"]).backward()
+            sums[kind] += loss.item() / (cfg["grad_accum"] // 2)
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(opt)
+        scaler.update()
+        sched.step()
+        if step % cfg["eval_every"] == 0 or step == total:
+            check(step, {f"loss_{k}": v / cfg["eval_every"] for k, v in sums.items()})
+            sums = dict.fromkeys(sums, 0.0)
+    res = {"best_val_macro_f1": round(best, 4), "best_step": best_step, "steps": total,
+           "minutes": round((time.perf_counter() - t0) / 60, 1),
+           "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device == "cuda" else None}
+    (out / "result.json").write_text(json.dumps(res, indent=2))
+    return res
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--set", nargs="*", default=[], help="overrides, e.g. --set max_steps=20 out=outputs/train/smoke")
+    a = ap.parse_args()
+    cfg = yaml.safe_load(a.config.read_text())
+    for kv in a.set:
+        k, v = kv.split("=", 1)
+        if k not in cfg:
+            raise SystemExit(f"unknown config key: {k}")
+        cfg[k] = yaml.safe_load(v)
+    print(json.dumps(train(cfg), indent=2))
+
+
+if __name__ == "__main__":
+    main()

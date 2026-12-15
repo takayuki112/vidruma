@@ -1,0 +1,52 @@
+import math
+import random
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+from PIL import Image
+
+from vidruma.data.point_images import GROUP_INDEX, IGNORE, PointCrops, build_cache
+from vidruma.train.train_points import CLASS_TO_GROUP, group_point_loss
+
+
+@pytest.mark.parametrize("orientation", [1, 3, 6, 8])
+def test_cache_and_crops_keep_points_on_their_pixels(tmp_path, orientation):
+    raw = np.zeros((60, 80, 3), np.uint8)
+    raw[:30, :40], raw[:30, 40:], raw[30:, :40], raw[30:, 40:] = 10, 80, 150, 220
+    exif = Image.Exif()
+    exif[274] = orientation
+    Image.fromarray(raw).save(tmp_path / "a.png", exif=exif)
+    colour = {"live_coral": 10, "bleached_coral": 80, "dead_coral": 150, "algae": 220}
+    pts = pd.DataFrame({"filename": "a.png", "Row": [10, 10, 50, 50], "Column": [10, 70, 10, 70], "truth": list(colour)})
+    df = build_cache(pts, tmp_path, tmp_path / "c", short_side=60)
+    with Image.open(tmp_path / "c" / "a.jpg") as im:
+        a = np.asarray(im)[..., 0].astype(int)
+    for r in df.itertuples():
+        assert abs(a[int(r.v * a.shape[0]), int(r.u * a.shape[1])] - colour[r.truth]) < 12
+    ds = PointCrops(df, tmp_path / "c", short_side=60, crop=48, jitter=(0.9, 1.2))
+    random.seed(0)
+    seen = 0
+    for _ in range(100):  # random crop, scale and flip
+        x, y = ds[0]
+        grey = (x[0] * 0.229 + 0.485) * 255
+        for g, c in colour.items():
+            for rr, cc in (y == GROUP_INDEX[g]).nonzero().tolist():
+                assert abs(float(grey[rr, cc]) - c) < 15
+                seen += 1
+    assert seen > 20
+
+
+def test_group_loss_accepts_any_class_of_the_group():
+    y = torch.full((1, 2, 2), IGNORE)
+    y[0, 0, 0] = GROUP_INDEX["bleached_coral"]
+    n = int((CLASS_TO_GROUP == GROUP_INDEX["bleached_coral"]).sum())
+    assert group_point_loss(torch.zeros(1, 40, 2, 2), y).item() == pytest.approx(math.log(40 / n))
+    for cls in (4, 16, 19, 33):
+        z = torch.zeros(1, 40, 2, 2)
+        z[0, cls] = 30
+        assert group_point_loss(z, y).item() < 1e-3
+    z = torch.zeros(1, 40, 2, 2, requires_grad=True)
+    group_point_loss(z, torch.full((1, 2, 2), IGNORE)).backward()
+    assert z.grad.abs().sum() == 0
