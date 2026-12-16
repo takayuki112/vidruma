@@ -11,7 +11,9 @@ Fine-tuned checkpoints are passed as name=path (512 px). --regions limits scorin
 """
 
 import argparse
+import ctypes
 import json
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
@@ -35,16 +37,25 @@ CHUNK = 100  # photos per worker process
 NAMES = {6447: "Chagos 2015", 4963: "Kenya 2024", 6712: "Seychelles", 8436: "Mauritius", 6625: "Oman 2024"}
 
 
+def _release_memory() -> None:
+    """Return freed image buffers to the OS; glibc otherwise keeps them and the process grows by GBs."""
+    if sys.platform == "linux":
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
 def _predict_chunk(sid: int, spec: tuple, pts: pd.DataFrame) -> pd.DataFrame:
     ckpt, short, crop = spec
     model = segformer.load(ckpt)
-    parts = []
-    for fn, g in pts.groupby("filename"):
+    pts = pts.sort_values("filename", kind="stable").reset_index(drop=True)
+    pred = np.zeros(len(pts), np.uint8)
+    for n, (fn, g) in enumerate(pts.groupby("filename")):
         with Image.open(Path("data/eval_images") / str(sid) / fn) as img:
             cls = sample_points(lambda im: segformer.predict(model, im, short_side=None, crop=crop),
                                 img, g["Row"].to_numpy(), g["Column"].to_numpy(), short)
-        parts.append(g.assign(pred_class=cls))
-    return pd.concat(parts)
+        pred[g.index] = cls
+        if n % 10 == 9:
+            _release_memory()
+    return pts.assign(pred_class=pred)
 
 
 def predict_points(sid: int, name: str, pts: pd.DataFrame, out: Path) -> pd.DataFrame:
@@ -52,7 +63,7 @@ def predict_points(sid: int, name: str, pts: pd.DataFrame, out: Path) -> pd.Data
     if not cache.exists():
         files = sorted(pts["filename"].unique())
         chunks = [pts[pts["filename"].isin(files[i:i + CHUNK])] for i in range(0, len(files), CHUNK)]
-        # A fresh process per chunk: memory was seen growing to 12 GB over one long run.
+        # A fresh process per chunk bounds memory and keeps one bad photo from losing a long run.
         with ProcessPoolExecutor(1, mp_context=get_context("spawn"), max_tasks_per_child=1) as pool:
             jobs = [pool.submit(_predict_chunk, sid, MODELS[name], c) for c in chunks]
             parts = [j.result() for j in tqdm(jobs, desc=f"{sid}/{name}")]
