@@ -13,11 +13,12 @@ Fine-tuned checkpoints are passed as name=path (512 px). --regions limits scorin
 import argparse
 import json
 import time
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import torch
 from PIL import Image
 from tqdm import tqdm
 
@@ -30,23 +31,32 @@ MODELS = {  # name: (checkpoint, short side, window)
     "b2": ("b2", 1024, 1024),
     "b5": ("b5", 1024, 1024),
 }
+CHUNK = 100  # photos per worker process
 NAMES = {6447: "Chagos 2015", 4963: "Kenya 2024", 6712: "Seychelles", 8436: "Mauritius", 6625: "Oman 2024"}
+
+
+def _predict_chunk(sid: int, spec: tuple, pts: pd.DataFrame) -> pd.DataFrame:
+    ckpt, short, crop = spec
+    model = segformer.load(ckpt)
+    parts = []
+    for fn, g in pts.groupby("filename"):
+        with Image.open(Path("data/eval_images") / str(sid) / fn) as img:
+            cls = sample_points(lambda im: segformer.predict(model, im, short_side=None, crop=crop),
+                                img, g["Row"].to_numpy(), g["Column"].to_numpy(), short)
+        parts.append(g.assign(pred_class=cls))
+    return pd.concat(parts)
 
 
 def predict_points(sid: int, name: str, pts: pd.DataFrame, out: Path) -> pd.DataFrame:
     cache = out / f"{sid}_{name}.parquet"
     if not cache.exists():
-        ckpt, short, crop = MODELS[name]
-        model = segformer.load(ckpt)
-        parts = []
-        for fn, g in tqdm(pts.groupby("filename"), desc=f"{sid}/{name}", mininterval=30):
-            with Image.open(Path("data/eval_images") / str(sid) / fn) as img:
-                cls = sample_points(lambda im: segformer.predict(model, im, short_side=None, crop=crop),
-                                    img, g["Row"].to_numpy(), g["Column"].to_numpy(), short)
-            parts.append(g.assign(pred_class=cls))
+        files = sorted(pts["filename"].unique())
+        chunks = [pts[pts["filename"].isin(files[i:i + CHUNK])] for i in range(0, len(files), CHUNK)]
+        # A fresh process per chunk: memory was seen growing to 12 GB over one long run.
+        with ProcessPoolExecutor(1, mp_context=get_context("spawn"), max_tasks_per_child=1) as pool:
+            jobs = [pool.submit(_predict_chunk, sid, MODELS[name], c) for c in chunks]
+            parts = [j.result() for j in tqdm(jobs, desc=f"{sid}/{name}")]
         pd.concat(parts).to_parquet(cache)
-        del model
-        torch.cuda.empty_cache()
     df = pd.read_parquet(cache)
     df["pred"] = df["pred_class"].map(COVER_GROUP)
     return df

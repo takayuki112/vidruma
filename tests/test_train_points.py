@@ -8,7 +8,7 @@ import torch
 from PIL import Image
 
 from vidruma.data.point_images import GROUP_INDEX, IGNORE, PointCrops, build_cache
-from vidruma.train.train_points import CLASS_TO_GROUP, group_point_loss
+from vidruma.train.train_points import CLASS_TO_GROUP, balanced_weights, group_point_loss
 
 
 @pytest.mark.parametrize("orientation", [1, 3, 6, 8])
@@ -50,3 +50,11 @@ def test_group_loss_accepts_any_class_of_the_group():
     z = torch.zeros(1, 40, 2, 2, requires_grad=True)
     group_point_loss(z, torch.full((1, 2, 2), IGNORE)).backward()
     assert z.grad.abs().sum() == 0
+
+
+def test_balanced_weights_equalise_live_and_bleached():
+    truth = pd.Series(["bleached_coral"] * 60 + ["live_coral"] * 20 + ["algae"] * 5)
+    w = balanced_weights(truth, ["live_coral", "bleached_coral"])
+    live, bleached = w[GROUP_INDEX["live_coral"]] * 20, w[GROUP_INDEX["bleached_coral"]] * 60
+    assert live == pytest.approx(40) and bleached == pytest.approx(40)
+    assert w[GROUP_INDEX["algae"]] == 1

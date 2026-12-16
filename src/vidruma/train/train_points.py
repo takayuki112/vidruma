@@ -36,14 +36,27 @@ SELECT = ["live_coral", "bleached_coral", "algae", "other"]
 CLASS_TO_GROUP = torch.tensor([GROUP_INDEX[COVER_GROUP[i]] for i in range(40)])
 
 
-def group_point_loss(logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """Mean -log P(group) over annotated pixels. logits (B, 40, H, W), y (B, H, W) group index."""
+def balanced_weights(truth: pd.Series, groups: list[str]) -> torch.Tensor:
+    """Per-group weights that give ``groups`` equal total weight and leave their combined weight unchanged."""
+    w = torch.ones(len(GROUP_INDEX))
+    n = truth.value_counts()
+    for g in groups:
+        w[GROUP_INDEX[g]] = n[groups].sum() / (len(groups) * n[g])
+    return w
+
+
+def group_point_loss(logits: torch.Tensor, y: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+    """(Weighted) mean -log P(group) over annotated pixels. logits (B, 40, H, W), y (B, H, W) group index."""
     keep = y != IGNORE
     if not keep.any():
         return logits.sum() * 0
     logp = F.log_softmax(logits.permute(0, 2, 3, 1)[keep], dim=1)
     in_group = CLASS_TO_GROUP.to(y.device)[None] == y[keep][:, None]
-    return -torch.logsumexp(logp.masked_fill(~in_group, float("-inf")), dim=1).mean()
+    nll = -torch.logsumexp(logp.masked_fill(~in_group, float("-inf")), dim=1)
+    if weight is None:
+        return nll.mean()
+    w = weight.to(y.device)[y[keep]]
+    return (w * nll).sum() / w.sum()
 
 
 @torch.inference_mode()
@@ -106,6 +119,12 @@ def train(cfg: dict) -> dict:
         opt, lambda s: (s + 1) / warm if s < warm else max(0.0, 1 - (s - warm) / max(1, total - warm)))
     scaler = torch.amp.GradScaler(enabled=device == "cuda" and amp == torch.float16)
 
+    balance = cfg.get("balance") or []
+    weight = balanced_weights(tr["truth"], balance) if balance else None
+    if weight is not None:
+        print("point weights", {g: round(float(weight[GROUP_INDEX[g]]), 3) for g in balance}, flush=True)
+    stop = min(total, cfg.get("stop_step") or total)  # stop early without changing the LR schedule
+
     log, best, best_step, t0 = [], -1.0, 0, time.perf_counter()
 
     def check(step: int, losses: dict) -> None:
@@ -114,7 +133,7 @@ def train(cfg: dict) -> dict:
         score = float(s.loc[SELECT, "f1"].fillna(0).mean())
         row = {"step": step, "minutes": round((time.perf_counter() - t0) / 60, 1), **losses, "val_macro_f1": score,
                **{f"{g}_{m}": s.loc[g, m] for g in SELECT for m in ("recall", "precision")}}
-        if step % cfg["coralscapes_every"] == 0 or step == total:
+        if step % cfg["coralscapes_every"] == 0 or step == stop:
             row["coralscapes_val_miou"] = evaluate(model, cs_val, {"scale": 0.5, "crop": 512}, cfg["coralscapes_images"])
         log.append(row)
         pd.DataFrame(log).to_csv(out / "log.csv", index=False)
@@ -125,14 +144,14 @@ def train(cfg: dict) -> dict:
 
     check(0, {})
     sums = {"points": 0.0, "masks": 0.0}
-    for step in range(1, total + 1):
+    for step in range(1, stop + 1):
         opt.zero_grad(set_to_none=True)
         for kind, it in (("points", points), ("masks", masks)) * (cfg["grad_accum"] // 2):
             x, y = (t.to(device, non_blocking=True) for t in next(it))
             with torch.autocast(device_type=device, dtype=amp, enabled=device == "cuda"):
                 logits = model(pixel_values=x).logits
             logits = F.interpolate(logits.float(), size=y.shape[-2:], mode="bilinear", align_corners=False)
-            loss = group_point_loss(logits, y) if kind == "points" else F.cross_entropy(logits, y, ignore_index=0)
+            loss = group_point_loss(logits, y, weight) if kind == "points" else F.cross_entropy(logits, y, ignore_index=0)
             scaler.scale(loss / cfg["grad_accum"]).backward()
             sums[kind] += loss.item() / (cfg["grad_accum"] // 2)
         scaler.unscale_(opt)
@@ -140,10 +159,10 @@ def train(cfg: dict) -> dict:
         scaler.step(opt)
         scaler.update()
         sched.step()
-        if step % cfg["eval_every"] == 0 or step == total:
+        if step % cfg["eval_every"] == 0 or step == stop:
             check(step, {f"loss_{k}": v / cfg["eval_every"] for k, v in sums.items()})
             sums = dict.fromkeys(sums, 0.0)
-    res = {"best_val_macro_f1": round(best, 4), "best_step": best_step, "steps": total,
+    res = {"best_val_macro_f1": round(best, 4), "best_step": best_step, "steps": stop,
            "minutes": round((time.perf_counter() - t0) / 60, 1),
            "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device == "cuda" else None}
     (out / "result.json").write_text(json.dumps(res, indent=2))
