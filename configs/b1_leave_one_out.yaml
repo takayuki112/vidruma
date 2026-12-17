@@ -1,0 +1,31 @@
+# B1 fine-tuned on expert points from all but one CoralNet source; the left-out source is the test set.
+#   uv run python -m vidruma.train.train_points --config configs/b1_leave_one_out.yaml --set leave_out=6447 out=...
+# Same recipe as b1_kenya_balanced.yaml; only the training photos differ.
+init: outputs/train/segformer_b1_coralscapes/best
+leave_out: 6447
+cache: data/point_cache          # one self-contained folder per source
+sources:                         # validation = whole areas held back from the training sources
+  4963: {column: Region, startswith: "Pate"}        # Kenya 2024: Lamu
+  6447: {column: Site, startswith: "BiEg"}          # Chagos 2015: sites starting with BiEg
+  8436: {column: Name, startswith: "P210"}          # Mauritius: last camera day (no site metadata)
+  6625: null                                        # Oman 2024: only two sites, all training
+data: local                      # Coralscapes; "hf" on Colab/Kaggle
+data_root: data/coralscapes
+short_side: 512
+crop: 512
+scale_jitter: [0.75, 1.5]
+batch_size: 2
+grad_accum: 4                    # half point crops, half Coralscapes crops
+lr: 3.0e-5
+head_lr_mult: 3.0
+weight_decay: 0.01
+max_steps: 3000
+warmup_steps: 200
+eval_every: 250
+coralscapes_every: 1000
+coralscapes_images: 166
+num_workers: 2
+seed: 0
+balance: [live_coral, bleached_coral]
+stop_step: 1500
+out: outputs/train/b1_leave_out

@@ -8,7 +8,12 @@ import torch
 from PIL import Image
 
 from vidruma.data.point_images import GROUP_INDEX, IGNORE, PointCrops, build_cache
-from vidruma.train.train_points import CLASS_TO_GROUP, balanced_weights, group_point_loss
+from vidruma.train.train_points import (
+    CLASS_TO_GROUP,
+    balanced_weights,
+    group_point_loss,
+    split_sources,
+)
 
 
 @pytest.mark.parametrize("orientation", [1, 3, 6, 8])
@@ -58,3 +63,13 @@ def test_balanced_weights_equalise_live_and_bleached():
     live, bleached = w[GROUP_INDEX["live_coral"]] * 20, w[GROUP_INDEX["bleached_coral"]] * 60
     assert live == pytest.approx(40) and bleached == pytest.approx(40)
     assert w[GROUP_INDEX["algae"]] == 1
+
+
+def test_leave_one_out_never_contains_the_test_source():
+    f = {s: pd.DataFrame({"source": s, "image": ["a.jpg", "b.jpg", "c.jpg"], "Site": ["x1", "y1", None]}) for s in (1, 2, 3)}
+    rules = {1: {"column": "Site", "startswith": "x"}, 2: None, 3: {"column": "Site", "startswith": "y"}}
+    d = split_sources(f, rules, leave_out=3)
+    assert set(d["source"]) == {1, 2}
+    assert d.loc[d["split"] == "val", "image"].tolist() == ["1/a.jpg"]
+    with pytest.raises(ValueError):
+        split_sources(f, rules, leave_out=9)

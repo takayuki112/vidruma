@@ -6,6 +6,8 @@ A point only says which cover group is right (e.g. "bleached coral"), not which 
 The loss is therefore -log of the summed probability of all classes in that group. Half of the
 micro-batches are Coralscapes crops with full masks, so the other classes are not forgotten.
 
+With ``sources`` and ``leave_out`` in the config, one whole CoralNet source is left out for testing.
+
 Splits are whole reef areas. The checkpoint is chosen on the validation area only (macro F1 over
 live, bleached, algae and other); test areas and other sources are never looked at here.
 """
@@ -73,6 +75,33 @@ def validate(model, df: pd.DataFrame, root: Path, short: int, crop: int) -> pd.D
     return group_scores(confusion(d["truth"], d["pred"]))
 
 
+def source_points(sid: int, root: Path) -> pd.DataFrame:
+    """Cached points of one CoralNet source; builds the image cache on first use."""
+    if not (root / "points.parquet").exists():
+        build_cache(load_points(Path(f"data/coralnet_annotations/{sid}.csv"), Path(f"data/coralnet/{sid}/manifest.csv")),
+                    Path(f"data/eval_images/{sid}"), root)
+    return pd.read_parquet(root / "points.parquet").assign(source=sid)
+
+
+def split_sources(frames: dict[int, pd.DataFrame], rules: dict, leave_out: int) -> pd.DataFrame:
+    """Leave-one-source-out: drop ``leave_out`` entirely, hold back whole areas of the others for validation.
+
+    ``rules[sid]`` is None (all training) or {"column": ..., "startswith": ...}.
+    """
+    if leave_out not in rules:
+        raise ValueError(f"leave_out={leave_out} is not one of the sources")
+    parts = []
+    for sid, rule in rules.items():
+        if sid == leave_out:
+            continue
+        d = frames[sid]
+        val = d[rule["column"]].fillna("").str.startswith(rule["startswith"]) if rule else pd.Series(False, d.index)
+        if rule and not 0 < val.mean() < 0.5:
+            raise ValueError(f"source {sid}: validation rule selects {val.mean():.0%} of points")
+        parts.append(d.assign(split=np.where(val, "val", "train"), image=f"{sid}/" + d["image"]))
+    return pd.concat(parts, ignore_index=True)
+
+
 def cycle(loader):
     while True:
         yield from loader
@@ -87,17 +116,17 @@ def train(cfg: dict) -> dict:
     out, root = Path(cfg["out"]), Path(cfg["cache"])
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
-    if not (root / "points.parquet").exists():
-        sid = cfg["source"]
-        build_cache(load_points(Path(f"data/coralnet_annotations/{sid}.csv"), Path(f"data/coralnet/{sid}/manifest.csv")),
-                    Path(f"data/eval_images/{sid}"), root)
-    df = pd.read_parquet(root / "points.parquet")
-    split = {a: s for s in ("train", "val", "test") for a in cfg["split"][s]}
-    if set(df["Region"]) != set(split):
-        raise ValueError(f"split does not cover regions exactly: {set(df['Region']) ^ set(split)}")
-    df["split"] = df["Region"].map(split)
+    if "sources" in cfg:
+        need = [s for s in cfg["sources"] if s != cfg["leave_out"]]
+        df = split_sources({s: source_points(s, root / str(s)) for s in need}, cfg["sources"], cfg["leave_out"])
+    else:
+        df = source_points(cfg["source"], root)
+        split = {a: s for s in ("train", "val", "test") for a in cfg["split"][s]}
+        if set(df["Region"]) != set(split):
+            raise ValueError(f"split does not cover regions exactly: {set(df['Region']) ^ set(split)}")
+        df["split"] = df["Region"].map(split)
     tr, va = df[df["split"] == "train"], df[df["split"] == "val"]
-    print({s: (g["image"].nunique(), g["truth"].value_counts().to_dict()) for s, g in df.groupby("split")}, flush=True)
+    print({s: (g["image"].nunique(), g["truth"].value_counts().to_dict()) for s, g in df.groupby(["source", "split"])}, flush=True)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     amp = torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported() else torch.float16
@@ -129,10 +158,13 @@ def train(cfg: dict) -> dict:
 
     def check(step: int, losses: dict) -> None:
         nonlocal best, best_step
-        s = validate(model, va, root, cfg["short_side"], cfg["crop"])
-        score = float(s.loc[SELECT, "f1"].fillna(0).mean())
+        by_source = {k: validate(model, g, root, cfg["short_side"], cfg["crop"]) for k, g in va.groupby("source")}
+        f1 = {k: float(v.loc[SELECT, "f1"].fillna(0).mean()) for k, v in by_source.items()}
+        score = float(np.mean(list(f1.values())))
         row = {"step": step, "minutes": round((time.perf_counter() - t0) / 60, 1), **losses, "val_macro_f1": score,
-               **{f"{g}_{m}": s.loc[g, m] for g in SELECT for m in ("recall", "precision")}}
+               **{f"{k}_macro_f1": v for k, v in f1.items()},
+               **{f"{k}_{g}_{m}": v.loc[g, m] for k, v in by_source.items()
+                  for g in SELECT for m in ("recall", "precision")}}
         if step % cfg["coralscapes_every"] == 0 or step == stop:
             row["coralscapes_val_miou"] = evaluate(model, cs_val, {"scale": 0.5, "crop": 512}, cfg["coralscapes_images"])
         log.append(row)
