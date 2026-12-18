@@ -8,11 +8,12 @@ import torch
 from PIL import Image
 
 from vidruma.data.point_images import GROUP_INDEX, IGNORE, PointCrops, build_cache
-from vidruma.train.train_points import CLASS_TO_GROUP, balanced_weights, group_point_loss, split_sources, target_points
+from vidruma.train.train_points import (
     CLASS_TO_GROUP,
     balanced_weights,
     group_point_loss,
     split_sources,
+    target_points,
 )
 
 
