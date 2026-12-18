@@ -35,4 +35,7 @@ num_workers: 2
 seed: 0
 balance: [live_coral, bleached_coral]
 stop_step: 1500
+select_on: [4963]               # pick the checkpoint on Kenya validation (Pate) only; the
+                                 # mean over all sources never rose, so 2 of 5 runs kept step 0
+save_last: true
 out: outputs/train/b1_label_count

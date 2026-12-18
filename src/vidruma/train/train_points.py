@@ -185,7 +185,8 @@ def train(cfg: dict) -> dict:
         nonlocal best, best_step
         by_source = {k: validate(model, g, root, cfg["short_side"], cfg["crop"]) for k, g in va.groupby("source")}
         f1 = {k: float(v.loc[SELECT, "f1"].fillna(0).mean()) for k, v in by_source.items()}
-        score = float(np.mean(list(f1.values())))
+        pick = [str(k) for k in cfg.get("select_on") or f1]  # sources that choose the checkpoint (default: all)
+        score = float(np.mean([v for k, v in f1.items() if str(k) in pick]))
         row = {"step": step, "minutes": round((time.perf_counter() - t0) / 60, 1), **losses, "val_macro_f1": score,
                **{f"{k}_macro_f1": v for k, v in f1.items()},
                **{f"{k}_{g}_{m}": v.loc[g, m] for k, v in by_source.items()
@@ -219,6 +220,8 @@ def train(cfg: dict) -> dict:
         if step % cfg["eval_every"] == 0 or step == stop:
             check(step, {f"loss_{k}": v / cfg["eval_every"] for k, v in sums.items()})
             sums = dict.fromkeys(sums, 0.0)
+    if cfg.get("save_last"):
+        model.save_pretrained(out / "last")
     res = {"best_val_macro_f1": round(best, 4), "best_step": best_step, "steps": stop,
            "minutes": round((time.perf_counter() - t0) / 60, 1),
            "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device == "cuda" else None}

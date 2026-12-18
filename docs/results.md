@@ -92,3 +92,33 @@ Takeaways:
 Limits: one annotator labelled Chagos, Kenya, Mauritius and Oman, so gains may partly be that person's labelling style.
 Each configuration was run once with one seed. The left-out source is never used for training or checkpoint choice,
 but the recipe was developed after seeing earlier results on these same sources.
+
+### How many labelled photos does a new region need?
+
+Start from the leave-one-out model that never saw Kenya (N = 0), add N labelled Kenya photos from the Kenya training
+areas, and test on the two Kenya areas never used for training (Watamu-Round Reef, Shimoni-Wasini; cover columns use
+the 184 photos with at least 10 scored points). Smaller photo sets are subsets of larger ones, and Kenya points make
+up half the point crops whatever N is. The checkpoint is chosen on the Kenya validation area (Lamu); "final" is the
+last step with no choice (`configs/b1_label_count.yaml`, `scripts/run_label_count.sh`, about 25 min per N).
+
+| Kenya photos (points) | Bleached points found | Precision | Live called bleached | Bleached share of coral | Bleached cover | Per-photo r, bleached cover |
+|---|---|---|---|---|---|---|
+| 0 | 53% | 83% | 2% | 31.5% | 10.2% | 0.71 |
+| 25 (~750) | 83% / 76% | 78% / 85% | 7% / 4% | 55.1% / 48.4% | 17.1% / 14.6% | 0.91 / 0.90 |
+| 50 | 82% / 74% | 76% / 80% | 13% / 6% | 58.6% / 43.7% | 17.5% / 15.0% | 0.88 / 0.88 |
+| 100 | 84% / 77% | 78% / 82% | 9% / 5% | 59.2% / 50.7% | 17.3% / 15.3% | 0.89 / 0.89 |
+| 200 | 89% / 81% | 76% / 81% | 11% / 5% | 61.8% / 52.6% | 18.5% / 16.1% | 0.92 / 0.89 |
+| 574 (all, ~17k) | 86% | 80% | 11% | 59.0% | 17.1% | 0.92 |
+| Kenya only, from Coralscapes B1 | 90% | 79% | 13% | 67.4% | 18.1% | 0.93 |
+| Expert | | | | 54.1% | 16.5% | |
+
+Cells show chosen checkpoint / final checkpoint (the same for 574, where the last step was chosen).
+
+* **25 labelled photos close most of the gap.** Bleached cover goes from 10.2% to 14.6-17.1% (expert 16.5%) and per-photo
+  r from 0.71 to 0.90. Going from 25 to 574 photos changes the numbers by about as much as the choice of checkpoint does.
+* **Adding Kenya costs some accuracy elsewhere.** Validation macro F1 on Mauritius falls from 0.64 to 0.49-0.58 and on
+  Chagos from 0.67 to 0.60-0.65. Coralscapes validation mIoU stays at about 37.
+* A first pass chose checkpoints on the mean over all validation sources. The Kenya gain never outweighed the losses
+  elsewhere, so two of five runs kept step 0. That rule was replaced; its outputs are not used here.
+
+Limits: one seed per N, one test region, one annotator. The Kenya validation area is small, so checkpoint choice is noisy.
