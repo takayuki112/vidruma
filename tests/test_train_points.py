@@ -8,7 +8,7 @@ import torch
 from PIL import Image
 
 from vidruma.data.point_images import GROUP_INDEX, IGNORE, PointCrops, build_cache
-from vidruma.train.train_points import (
+from vidruma.train.train_points import CLASS_TO_GROUP, balanced_weights, group_point_loss, split_sources, target_points
     CLASS_TO_GROUP,
     balanced_weights,
     group_point_loss,
@@ -73,3 +73,15 @@ def test_leave_one_out_never_contains_the_test_source():
     assert d.loc[d["split"] == "val", "image"].tolist() == ["1/a.jpg"]
     with pytest.raises(ValueError):
         split_sources(f, rules, leave_out=9)
+
+
+def test_target_photos_are_nested_and_never_include_test_areas():
+    d = pd.DataFrame({"image": [f"{i}.jpg" for i in range(30)], "Region": ["tr"] * 20 + ["va"] * 5 + ["te"] * 5})
+    rule = {"column": "Region", "train": ["tr"], "val": ["va"]}
+    small, big = (target_points(d, rule, 7, n) for n in (5, 10))
+    pick = lambda x: set(x.loc[x["split"] == "train", "image"])
+    assert len(pick(small)) == 5 and pick(small) <= pick(big)
+    assert not (small["Region"] == "te").any() and (small["split"] == "val").sum() == 5
+    assert small["image"].str.startswith("7/").all()
+    with pytest.raises(ValueError):
+        target_points(d, rule, 7, 21)

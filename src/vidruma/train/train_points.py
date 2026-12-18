@@ -7,6 +7,7 @@ The loss is therefore -log of the summed probability of all classes in that grou
 micro-batches are Coralscapes crops with full masks, so the other classes are not forgotten.
 
 With ``sources`` and ``leave_out`` in the config, one whole CoralNet source is left out for testing.
+With ``target_photos`` > 0, that many photos of the left-out source are added back (label-count experiment).
 
 Splits are whole reef areas. The checkpoint is chosen on the validation area only (macro F1 over
 live, bleached, algae and other); test areas and other sources are never looked at here.
@@ -102,6 +103,18 @@ def split_sources(frames: dict[int, pd.DataFrame], rules: dict, leave_out: int) 
     return pd.concat(parts, ignore_index=True)
 
 
+def target_points(d: pd.DataFrame, rule: dict, sid: int, photos: int, seed: int = 0) -> pd.DataFrame:
+    """A few labelled photos from a new region: ``photos`` random photos from the training areas
+    (nested: the first 25 are also in the first 50), plus its validation areas. Its test areas are dropped."""
+    col = d[rule["column"]]
+    pool = sorted(d.loc[col.isin(rule["train"]), "image"].unique())
+    keep = set(np.random.default_rng(seed).permutation(pool)[:photos])
+    if photos > len(pool):
+        raise ValueError(f"asked for {photos} photos, only {len(pool)} in the training areas")
+    tr, va = d[d["image"].isin(keep)], d[col.isin(rule["val"])]
+    return pd.concat([tr.assign(split="train"), va.assign(split="val")]).assign(image=lambda x: f"{sid}/" + x["image"])
+
+
 def cycle(loader):
     while True:
         yield from loader
@@ -119,6 +132,10 @@ def train(cfg: dict) -> dict:
     if "sources" in cfg:
         need = [s for s in cfg["sources"] if s != cfg["leave_out"]]
         df = split_sources({s: source_points(s, root / str(s)) for s in need}, cfg["sources"], cfg["leave_out"])
+        if cfg.get("target_photos"):
+            sid, rule = cfg["leave_out"], cfg["target"]
+            df = pd.concat([df, target_points(source_points(sid, root / str(sid)), rule, sid, cfg["target_photos"])],
+                           ignore_index=True)
     else:
         df = source_points(cfg["source"], root)
         split = {a: s for s in ("train", "val", "test") for a in cfg["split"][s]}
@@ -133,7 +150,15 @@ def train(cfg: dict) -> dict:
     jitter = tuple(cfg["scale_jitter"])
     kw = {"batch_size": cfg["batch_size"], "shuffle": True, "drop_last": True, "num_workers": cfg["num_workers"],
           "pin_memory": device == "cuda", "persistent_workers": cfg["num_workers"] > 0}
-    points = cycle(DataLoader(PointCrops(tr, root, cfg["short_side"], cfg["crop"], jitter), **kw))
+    crops = PointCrops(tr, root, cfg["short_side"], cfg["crop"], jitter)
+    if cfg.get("target_photos"):
+        # Oversample the new region's photos so they make up ``target_share`` of the point crops.
+        new = np.array([n.startswith(f"{cfg['leave_out']}/") for n, *_ in crops.items])
+        w = np.where(new, cfg["target_share"] / new.sum(), (1 - cfg["target_share"]) / (~new).sum())
+        sampler = torch.utils.data.WeightedRandomSampler(torch.as_tensor(w), len(crops), replacement=True)
+        points = cycle(DataLoader(crops, sampler=sampler, **{**kw, "shuffle": False}))
+    else:
+        points = cycle(DataLoader(crops, **kw))
     masks = cycle(DataLoader(CoralscapesTrain(load_split("train", cfg["data"], cfg["data_root"]), 0.5,
                                               cfg["crop"], jitter), **kw))
     cs_val = load_split("validation", cfg["data"], cfg["data_root"])
